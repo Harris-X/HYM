@@ -22,6 +22,11 @@
   * 只合并 transformer 语言层的线性权重 (2D); 1D bias / norm / rotary_emb 保留 host 值;
     缺失模块或形状不匹配的模块保留 host 值, 并在统计中计数;
   * 计算全程 fp32, 最终按 host dtype 写回;
+  * I/O (2026-12-30 流式化): 三个模型均为 safetensors 时默认按 shard 流式处理——
+    用 mmap 惰性读取当前 key 的张量、逐 shard 写出合并结果, 不再把 3 份权重
+    (约 46GB) 整份读进 CPU 内存 (峰值匿名内存从 ~50GB 降到约 1 个输出 shard,
+    ~3-4GB); 与旧的全量加载逐 key 数值完全一致。若输入含 pytorch_model.bin
+    格式则自动回退旧的全量加载路径; 也可用 --legacy-io 强制旧路径对比/调试。
   * 若 donor 存在 multiway 碰撞 (同一规范键下有多个分支, 如 mPLUG-Owl2 的 k/v),
     --multiway-combine output_sum (默认): 每个分支独立走完整流水线, Δ 相加,
       插值项 W_B 取分支均值;
@@ -48,6 +53,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import safetensors.torch
 import torch
+from safetensors import safe_open
 
 try:  # 可选的进度条 / 内存统计 (Windows 无 resource 模块)
     from tqdm import tqdm
@@ -124,6 +130,52 @@ def load_weights(base_path: str, index_filename: str = "model.safetensors.index.
         f"model.safetensors.index.json / model.safetensors / "
         f"pytorch_model.bin.index.json / pytorch_model.bin"
     )
+
+
+def has_safetensors_checkpoint(base_path: str) -> bool:
+    """该目录是否是 safetensors 格式 (分片 index 或单文件)。"""
+    return osp.exists(osp.join(base_path, "model.safetensors.index.json")) or osp.exists(
+        osp.join(base_path, "model.safetensors")
+    )
+
+
+class LazySafetensorsCheckpoint:
+    """基于 mmap 的惰性只读 checkpoint: 按 key 逐个取张量, 不把整份模型读进内存。
+
+    仅描述 safetensors (分片 index 或单文件); 每个 shard 用一次 safe_open 句柄复用。
+    """
+
+    def __init__(self, base_path: str):
+        self.base_path = base_path
+        self._handles: Dict[str, Any] = {}
+        idx = osp.join(base_path, "model.safetensors.index.json")
+        single = osp.join(base_path, "model.safetensors")
+        if osp.exists(idx):
+            with open(idx, "r", encoding="utf-8") as f:
+                self.weight_map: Dict[str, str] = dict(json.load(f)["weight_map"])
+        elif osp.exists(single):
+            with safe_open(single, framework="pt", device="cpu") as f:
+                self.weight_map = {k: "model.safetensors" for k in f.keys()}
+        else:
+            raise FileNotFoundError(
+                f"{base_path} 没有 model.safetensors(.index.json), 无法流式读取"
+            )
+
+    def _handle(self, shard: str):
+        h = self._handles.get(shard)
+        if h is None:
+            h = safe_open(osp.join(self.base_path, shard), framework="pt", device="cpu")
+            self._handles[shard] = h
+        return h
+
+    def keys(self) -> List[str]:
+        return list(self.weight_map.keys())
+
+    def get(self, key: str) -> torch.Tensor:
+        return self._handle(self.weight_map[key]).get_tensor(key)
+
+    def close(self) -> None:
+        self._handles.clear()
 
 
 def canon_module_name(name: str) -> str:
@@ -334,16 +386,114 @@ def merge_module_multi(
 
 
 # ---------------------------------------------------------------------------
+# 单 key 合并 (legacy 全量加载 与 streaming 两条路径共用, 保证数值完全一致)
+# ---------------------------------------------------------------------------
+def _new_ctr() -> Dict[str, Any]:
+    return {
+        "n_total": 0,
+        "n_merged": 0,
+        "n_missing_anchor": 0,
+        "n_missing_donor": 0,
+        "n_shape_mismatch": 0,
+        "n_anchor_collision_unsupported": 0,
+        "n_multi_branch_merged": 0,
+        "n_gpu_oom": 0,
+        "n_1d": 0,
+        "lam_sum": 0.0,
+        "pos_ratio_sum": 0.0,
+    }
+
+
+def _merge_one_key(
+    key: str,
+    W_A: torch.Tensor,
+    groups_0: Dict[str, List[str]],
+    groups_B: Dict[str, List[str]],
+    get_W0,
+    get_WB,
+    args: argparse.Namespace,
+    device: str,
+    ctr: Dict[str, Any],
+) -> Tuple[torch.Tensor, str]:
+    """对单个 host key 计算合并权重; 返回 (W_new, 更新后的 device)。
+
+    条件不满足/被跳过时返回原 W_A(即保留 host 值), 并按要求计数;
+    device 发生 CUDA OOM 回退时返回 "cpu" 由调用方延续。
+    """
+    ck = canon_key(key)
+    anchor_keys = groups_0.get(ck, [])
+    donor_keys = groups_B.get(ck, [])
+    if not anchor_keys:
+        ctr["n_missing_anchor"] += 1
+        return W_A, device
+    if not donor_keys:
+        ctr["n_missing_donor"] += 1
+        return W_A, device
+    if len(anchor_keys) > 1:
+        ctr["n_anchor_collision_unsupported"] += 1
+        return W_A, device
+    W0 = get_W0(anchor_keys[0])
+    W_Bs = [get_WB(k) for k in donor_keys]
+    if W0.ndim != 2 or W_A.ndim != 2 or any(wb.ndim != 2 for wb in W_Bs):
+        ctr["n_1d"] += 1  # bias 等非 2D 权重保留 host 值
+        return W_A, device
+    if W0.shape != W_A.shape or any(wb.shape != W_A.shape for wb in W_Bs):
+        ctr["n_shape_mismatch"] += 1
+        return W_A, device
+
+    multi = len(W_Bs) > 1
+    if multi and args.multiway_combine == "mean":
+        W_Bs = [torch.stack([wb.float() for wb in W_Bs], dim=0).mean(dim=0)]
+    use_multi = multi and args.multiway_combine != "mean"
+    merge_fn = merge_module_multi if use_multi else merge_module
+    merge_args = (W0, W_A, (W_Bs if use_multi else W_Bs[0]), args.rank, args.alpha, args.interp_alpha)
+    merge_kw = {"conflict_filter": args.conflict_filter, "ortho_scale": args.ortho_scale}
+    if device == "cuda":
+        try:
+            W_new, diag = merge_fn(*merge_args, device, **merge_kw)
+        except torch.cuda.OutOfMemoryError:
+            ctr["n_gpu_oom"] += 1
+            if ctr["n_gpu_oom"] == 1:
+                print(f"\n[WARN] {key}: CUDA OOM -> 本模块及后续模块回退 CPU SVD")
+            torch.cuda.empty_cache()
+            device = "cpu"
+            W_new, diag = merge_fn(*merge_args, "cpu", **merge_kw)
+    else:
+        W_new, diag = merge_fn(*merge_args, device, **merge_kw)
+    if diag.get("skipped"):
+        return W_A, device
+    ctr["n_merged"] += 1
+    if multi:
+        ctr["n_multi_branch_merged"] += 1
+    ctr["lam_sum"] += diag["lambda_apt"]
+    ctr["pos_ratio_sum"] += diag["positive_surplus_ratio"]
+    if ctr["n_merged"] % 16 == 0:
+        rss_msg = ""
+        if resource is not None:
+            try:
+                rss_peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1048576.0
+                rss_msg = f" (peakRSS={rss_peak:.1f}GB)"
+            except Exception:
+                pass
+        print(f"  ... {ctr['n_merged']} 模块完成{rss_msg}", flush=True)
+    return W_new, device
+
+
+# ---------------------------------------------------------------------------
 # 映射 / 设备 / 保存
 # ---------------------------------------------------------------------------
-def _build_index(weights: Dict[str, torch.Tensor]) -> Tuple[Dict[str, List[str]], int]:
+def _build_index_from_keys(keys) -> Tuple[Dict[str, List[str]], int]:
     """canon_key -> 原始 key 列表 (按遍历顺序); 另返回碰撞键数量。"""
     groups: Dict[str, List[str]] = defaultdict(list)
-    for k in weights.keys():
+    for k in keys:
         if need_merge(k):
             groups[canon_key(k)].append(k)
     n_collision = sum(1 for ks in groups.values() if len(ks) > 1)
     return groups, n_collision
+
+
+def _build_index(weights: Dict[str, torch.Tensor]) -> Tuple[Dict[str, List[str]], int]:
+    return _build_index_from_keys(weights.keys())
 
 
 def resolve_device(dev: str, min_free_gb: float = 8.0) -> str:
@@ -413,8 +563,9 @@ def _save_model(args: argparse.Namespace, merged: Dict[str, torch.Tensor]) -> st
 # ---------------------------------------------------------------------------
 # 主流程
 # ---------------------------------------------------------------------------
-def run(args: argparse.Namespace) -> None:
-    print("\n--- [TA_hyb] task_delta + apt(identity) + hybrid ---")
+def _run_legacy(args: argparse.Namespace) -> None:
+    """旧的全量加载路径: 把 3 个模型整份读入内存 (仅 .bin 输入或 --legacy-io 时使用)。"""
+    print("\n--- [TA_hyb] task_delta + apt(identity) + hybrid (legacy io) ---")
     print(
         f"    rank={args.rank} alpha={args.alpha} interp_alpha={args.interp_alpha} "
         f"multiway_combine={args.multiway_combine}"
@@ -444,11 +595,7 @@ def run(args: argparse.Namespace) -> None:
 
     merged: Dict[str, torch.Tensor] = dict(weights_A)
 
-    n_total = n_merged = n_missing_anchor = n_missing_donor = n_shape_mismatch = 0
-    n_anchor_collision_unsupported = n_multi_branch_merged = 0
-    n_gpu_oom = n_1d = 0
-    lam_sum = 0.0
-    pos_ratio_sum = 0.0
+    ctr = _new_ctr()
 
     # 共享键引用计数 (多个 host key 可映射到同一 anchor/donor key)
     need: Dict[str, int] = defaultdict(int)
@@ -474,75 +621,41 @@ def run(args: argparse.Namespace) -> None:
     for key in tqdm(list(weights_A.keys()), desc="TA_hyb", disable=args.no_progress):
         if not need_merge(key):
             continue
-        n_total += 1
+        ctr["n_total"] += 1
         ck = canon_key(key)
         anchor_keys = groups_0.get(ck, [])
         donor_keys = groups_B.get(ck, [])
         anchor_key0 = anchor_keys[0] if anchor_keys else None
         try:
-            if not anchor_keys:
-                n_missing_anchor += 1
-                continue
-            if not donor_keys:
-                n_missing_donor += 1
-                continue
-            if len(anchor_keys) > 1:
-                n_anchor_collision_unsupported += 1
-                continue
-            if anchor_key0 not in weights_0:
-                n_missing_anchor += 1
-                continue
-            W0 = weights_0[anchor_key0]
-            W_A = weights_A[key]
-            W_Bs = [weights_B[k] for k in donor_keys]
-            if W0.ndim != 2 or W_A.ndim != 2 or any(wb.ndim != 2 for wb in W_Bs):
-                n_1d += 1  # bias 等非 2D 权重保留 host 值
-                continue
-            if W0.shape != W_A.shape or any(wb.shape != W_A.shape for wb in W_Bs):
-                n_shape_mismatch += 1
-                continue
-
-            multi = len(W_Bs) > 1
-            if multi and args.multiway_combine == "mean":
-                W_Bs = [torch.stack([wb.float() for wb in W_Bs], dim=0).mean(dim=0)]
-            use_multi = multi and args.multiway_combine != "mean"
-            merge_fn = merge_module_multi if use_multi else merge_module
-            merge_args = (W0, W_A, (W_Bs if use_multi else W_Bs[0]), args.rank, args.alpha, args.interp_alpha)
-            merge_kw = {"conflict_filter": args.conflict_filter, "ortho_scale": args.ortho_scale}
-            if device == "cuda":
-                try:
-                    W_new, diag = merge_fn(*merge_args, device, **merge_kw)
-                except torch.cuda.OutOfMemoryError:
-                    n_gpu_oom += 1
-                    if n_gpu_oom == 1:
-                        print(f"\n[WARN] {key}: CUDA OOM -> 本模块及后续模块回退 CPU SVD")
-                    torch.cuda.empty_cache()
-                    device = "cpu"
-                    W_new, diag = merge_fn(*merge_args, "cpu", **merge_kw)
-            else:
-                W_new, diag = merge_fn(*merge_args, device, **merge_kw)
-            if diag.get("skipped"):
-                continue
+            W_new, device = _merge_one_key(
+                key,
+                weights_A[key],
+                groups_0,
+                groups_B,
+                lambda k: weights_0[k],
+                lambda k: weights_B[k],
+                args,
+                device,
+                ctr,
+            )
             merged[key] = W_new
-            n_merged += 1
-            if multi:
-                n_multi_branch_merged += 1
-            lam_sum += diag["lambda_apt"]
-            pos_ratio_sum += diag["positive_surplus_ratio"]
-            if n_merged % 16 == 0:
-                rss_msg = ""
-                if resource is not None:
-                    try:
-                        rss_peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1048576.0
-                        rss_msg = f" (peakRSS={rss_peak:.1f}GB)"
-                    except Exception:
-                        pass
-                print(f"  ... {n_merged} 模块完成{rss_msg}", flush=True)
         finally:
             weights_A.pop(key, None)
             _release("0", anchor_key0, weights_0)
             for _dk in donor_keys:
                 _release("B", _dk, weights_B)
+
+    n_total = ctr["n_total"]
+    n_merged = ctr["n_merged"]
+    n_missing_anchor = ctr["n_missing_anchor"]
+    n_missing_donor = ctr["n_missing_donor"]
+    n_shape_mismatch = ctr["n_shape_mismatch"]
+    n_anchor_collision_unsupported = ctr["n_anchor_collision_unsupported"]
+    n_multi_branch_merged = ctr["n_multi_branch_merged"]
+    n_gpu_oom = ctr["n_gpu_oom"]
+    n_1d = ctr["n_1d"]
+    lam_sum = ctr["lam_sum"]
+    pos_ratio_sum = ctr["pos_ratio_sum"]
 
     print(
         f"[Done] merged={n_merged}/{n_total} (multi_branch={n_multi_branch_merged})  "
@@ -590,6 +703,150 @@ def run(args: argparse.Namespace) -> None:
     print(f"[Saved] {out_root}")
 
 
+def _run_streaming(args: argparse.Namespace) -> None:
+    """流式路径: 三个 checkpoint 均为 safetensors 时使用。
+
+    做法: 用 mmap 惰性读取 (只取当前 key 的权重), 按 host 的输出 shard 逐个处理并写出,
+    写完一个 shard 即释放, 因此内存峰值约为 1 个输出 shard (而不是 3 个整模型)。
+    每 key 的合并数学与 _run_legacy 共用 _merge_one_key, 结果逐位一致。
+    """
+    print("\n--- [TA_hyb] task_delta + apt(identity) + hybrid (streaming io) ---")
+    print(
+        f"    rank={args.rank} alpha={args.alpha} interp_alpha={args.interp_alpha} "
+        f"multiway_combine={args.multiway_combine}"
+    )
+
+    device = resolve_device(getattr(args, "device", "cpu"), getattr(args, "gpu_min_free_gb", 8.0))
+    if device == "cuda":
+        torch.cuda.empty_cache()
+        free_b, total_b = torch.cuda.mem_get_info()
+        print(f"    device=cuda, 当前空闲显存 {free_b / 2**30:.1f}/{total_b / 2**30:.1f} GiB")
+    else:
+        print(f"    device={device}")
+
+    ck0 = LazySafetensorsCheckpoint(args.anchor_model)
+    ckA = LazySafetensorsCheckpoint(args.host_model)
+    ckB = LazySafetensorsCheckpoint(args.donor_model)
+
+    groups_0, coll_0 = _build_index_from_keys(ck0.keys())
+    groups_B, coll_B = _build_index_from_keys(ckB.keys())
+    if coll_0:
+        print(f"[Map] 锚点 canon 碰撞 {coll_0} 个: 命中的 host key 会被跳过, 不静默猜配对")
+    if coll_B:
+        print(
+            f"[Map] donor canon 碰撞 {coll_B} 个: multiway_combine={args.multiway_combine} "
+            f"(output_sum=各分支独立流水线后 Δ 相加 / mean=输入端分支平均)"
+        )
+
+    ctr = _new_ctr()
+
+    # host 输出 shard -> 该 shard 内的 key (按 host weight_map 分组, 输出分片名与 host 一致)
+    shard_to_keys: Dict[str, List[str]] = defaultdict(list)
+    for k in ckA.keys():
+        shard_to_keys[ckA.weight_map[k]].append(k)
+
+    out_root = _output_root(args)
+    os.makedirs(out_root, exist_ok=True)
+
+    pbar = tqdm(total=len(ckA.weight_map), desc="TA_hyb", disable=args.no_progress)
+    for shard in sorted(shard_to_keys):
+        out_state: Dict[str, torch.Tensor] = {}
+        for key in shard_to_keys[shard]:
+            W_A = ckA.get(key)
+            if need_merge(key):
+                ctr["n_total"] += 1
+                W_new, device = _merge_one_key(
+                    key, W_A, groups_0, groups_B, ck0.get, ckB.get, args, device, ctr
+                )
+                out_state[key] = W_new
+            else:
+                out_state[key] = W_A
+            pbar.update(1)
+
+        shard_out = osp.join(out_root, shard)
+        if shard.endswith(".safetensors"):
+            safetensors.torch.save_file(out_state, shard_out)
+        else:
+            torch.save(out_state, shard_out)
+        del out_state
+        # 释放该 host shard 的 mmap 句柄 (文件页留给 page cache, 进程 RSS 不累积)
+        ckA._handles.pop(shard, None)
+    pbar.close()
+
+    _copy_side_files(args.host_model, out_root)
+
+    n_total = ctr["n_total"]
+    n_merged = ctr["n_merged"]
+    n_missing_anchor = ctr["n_missing_anchor"]
+    n_missing_donor = ctr["n_missing_donor"]
+    n_shape_mismatch = ctr["n_shape_mismatch"]
+    n_anchor_collision_unsupported = ctr["n_anchor_collision_unsupported"]
+    n_multi_branch_merged = ctr["n_multi_branch_merged"]
+    n_gpu_oom = ctr["n_gpu_oom"]
+    n_1d = ctr["n_1d"]
+    lam_sum = ctr["lam_sum"]
+    pos_ratio_sum = ctr["pos_ratio_sum"]
+
+    print(
+        f"[Done] merged={n_merged}/{n_total} (multi_branch={n_multi_branch_merged})  "
+        f"missing_anchor={n_missing_anchor}  missing_donor={n_missing_donor}  "
+        f"shape_mismatch={n_shape_mismatch}  anchor_collision_unsupported={n_anchor_collision_unsupported}  "
+        f"non_2d={n_1d}  final_device={device}  gpu_oom_fallback={n_gpu_oom}"
+    )
+    if n_merged:
+        print(
+            f"[Diag] mean lambda_apt={lam_sum / n_merged:.4f}  "
+            f"mean positive_surplus_ratio={pos_ratio_sum / n_merged:.4f}"
+        )
+    if n_merged == 0:
+        raise RuntimeError("没有合并任何模块 (产物将等同于 host 副本), 请检查模型路径与映射。")
+
+    meta = {
+        "method": "TA_hyb",
+        "io_mode": "streaming",
+        "anchor_model": args.anchor_model,
+        "host_model": args.host_model,
+        "donor_model": args.donor_model,
+        "rank": args.rank,
+        "alpha": args.alpha,
+        "interp_alpha": args.interp_alpha,
+        "device": device,
+        "gpu_oom_fallback": n_gpu_oom,
+        "n_total": n_total,
+        "n_merged": n_merged,
+        "n_missing_anchor": n_missing_anchor,
+        "n_missing_donor": n_missing_donor,
+        "n_shape_mismatch": n_shape_mismatch,
+        "n_non_2d": n_1d,
+        "n_anchor_multiway_collisions": coll_0,
+        "n_donor_multiway_collisions": coll_B,
+        "n_anchor_collision_unsupported": n_anchor_collision_unsupported,
+        "n_multi_branch_merged": n_multi_branch_merged,
+        "multiway_combine_mode": args.multiway_combine,
+        "conflict_filter": args.conflict_filter,
+        "ortho_scale": args.ortho_scale,
+        "mean_lambda_apt": (lam_sum / n_merged) if n_merged else None,
+        "mean_positive_surplus_ratio": (pos_ratio_sum / n_merged) if n_merged else None,
+    }
+    with open(osp.join(out_root, "merge_meta_ta_hyb.json"), "w", encoding="utf-8") as f:
+        json.dump(meta, f, indent=2, ensure_ascii=False)
+    print(f"[Saved] {out_root}")
+
+
+def run(args: argparse.Namespace) -> None:
+    """I/O 入口: 三个模型都是 safetensors 时走流式 (默认), 否则回退旧的全量加载。"""
+    if getattr(args, "legacy_io", False):
+        print("[io] --legacy-io: 使用整份加载 (旧路径)")
+        return _run_legacy(args)
+    if all(
+        has_safetensors_checkpoint(p)
+        for p in (args.anchor_model, args.host_model, args.donor_model)
+    ):
+        return _run_streaming(args)
+    print("[io] 检测到输入不是 safetensors (存在 pytorch_model.bin 等), 回退整份加载路径")
+    return _run_legacy(args)
+
+
 def build_argparser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -618,6 +875,10 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--no-progress", action="store_true")
     ap.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
     ap.add_argument("--gpu-min-free-gb", type=float, default=8.0)
+    ap.add_argument(
+        "--legacy-io", action="store_true",
+        help="强制用旧的全量加载路径 (3 个模型整份读入内存; 默认 safetensors 走流式, 两者数值一致)",
+    )
     return ap
 
 
