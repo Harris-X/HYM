@@ -340,3 +340,9 @@ python ta_hyb.py \
 ```
 
 输出目录命名：`<output-dir>/<host_basename>/ta_hyb_r{rank}_a{alpha}_ia{interp_alpha}[_{tag_suffix}]/`，并写入 `merge_meta_ta_hyb.json`（含合并数量、缺失统计、`mean_lambda_apt`、`mean_positive_surplus_ratio` 等）。
+
+### 9.1 流式 I/O 与 metadata 修复（2026-12-30）
+
+- **流式路径**：三个模型都是 safetensors 时默认按 host 输出 shard 逐个处理：`safe_open`（mmap）按 key 取权重 → 算完一个 shard 立刻 `save_file` 写出并释放，不再把 3 个模型（约 46GB）整份读进内存（匿名内存峰值约 1 个输出 shard，约 3–4GB）。与旧全量路径共用 `_merge_one_key`，数值逐位一致（合成模型对比 maxdiff=0.0，meta 除 `io_mode` 外一致）。含 `pytorch_model.bin` 的模型自动回退旧路径；`--legacy-io` 可强制旧路径。
+- **safetensors metadata**：保存分片/单文件时必须带 `metadata={"format": "pt"}`。此前 `save_file` 未传 metadata，transformers 4.45 的 `modeling_utils.load_state_dict` 执行 `metadata.get("format")` 时读到 `None`，抛 `AttributeError: 'NoneType' object has no attribute 'get'`，导致 lmms-eval 无法加载合并产物。现 legacy 与 streaming 两条路径都已写入 `metadata={"format": "pt"}`，保存后调用 `verify_safetensors_metadata()` 自检（缺 format 立即报错）。
+- **流水线口径**（`run_adamms.sh`）：`--multiway-combine mean`（当前 G1 无碰撞两种等价；G3 有碰撞实验 mean 的 SUM8 更高 420.27 vs 418.40）；`--interp-alpha` 对齐统一 α=0.3；`--rank 128 --alpha 0.5` 保持方法默认。

@@ -547,17 +547,40 @@ def _save_model(args: argparse.Namespace, merged: Dict[str, torch.Tensor]) -> st
                 shards[weight_map[k]][k] = v
         for shard, state in shards.items():
             if shard.endswith(".safetensors"):
-                safetensors.torch.save_file(state, osp.join(out_root, shard))
+                # metadata={"format": "pt"} 必须写: transformers 的 load_state_dict 会做
+                # metadata.get("format") 检查, 缺 metadata 会报 AttributeError: NoneType.get
+                safetensors.torch.save_file(state, osp.join(out_root, shard), metadata={"format": "pt"})
             else:
                 torch.save(state, osp.join(out_root, shard))
     elif osp.exists(osp.join(args.host_model, "model.safetensors")):
-        safetensors.torch.save_file(merged, osp.join(out_root, "model.safetensors"))
+        safetensors.torch.save_file(merged, osp.join(out_root, "model.safetensors"), metadata={"format": "pt"})
     elif osp.exists(osp.join(args.host_model, "pytorch_model.bin")):
         torch.save(merged, osp.join(out_root, "pytorch_model.bin"))
     else:
-        safetensors.torch.save_file(merged, osp.join(out_root, "model.safetensors"))
+        safetensors.torch.save_file(merged, osp.join(out_root, "model.safetensors"), metadata={"format": "pt"})
     _copy_side_files(args.host_model, out_root)
     return out_root
+
+
+def verify_safetensors_metadata(out_root: str) -> None:
+    """检查写出的每个 .safetensors 都带 metadata={'format': 'pt'}。
+
+    transformers.modeling_utils.load_state_dict 会读 header metadata 并调用
+    metadata.get("format"); 不写 metadata 时 transformers 加载合并产物会直接报
+    AttributeError: 'NoneType' object has no attribute 'get'。
+    """
+    shards = sorted(
+        fn for fn in os.listdir(out_root) if fn.endswith(".safetensors")
+    )
+    if not shards:
+        return
+    for fn in shards:
+        with safe_open(osp.join(out_root, fn), framework="pt", device="cpu") as f:
+            md = f.metadata() or {}
+        if md.get("format") not in ("pt", "tf", "flax", "mlx"):
+            raise RuntimeError(
+                f"写出 {fn} 的 safetensors metadata 缺失 format: {md} (transformers 将无法加载)"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -672,6 +695,7 @@ def _run_legacy(args: argparse.Namespace) -> None:
         raise RuntimeError("没有合并任何模块 (产物将等同于 host 副本), 请检查模型路径与映射。")
 
     out_root = _save_model(args, merged)
+    verify_safetensors_metadata(out_root)
     meta = {
         "method": "TA_hyb",
         "anchor_model": args.anchor_model,
@@ -765,7 +789,9 @@ def _run_streaming(args: argparse.Namespace) -> None:
 
         shard_out = osp.join(out_root, shard)
         if shard.endswith(".safetensors"):
-            safetensors.torch.save_file(out_state, shard_out)
+            # 必须写 metadata={'format':'pt'}, 否则 transformers 加载时报
+            # AttributeError: 'NoneType' object has no attribute 'get'
+            safetensors.torch.save_file(out_state, shard_out, metadata={"format": "pt"})
         else:
             torch.save(out_state, shard_out)
         del out_state
@@ -773,6 +799,7 @@ def _run_streaming(args: argparse.Namespace) -> None:
         ckA._handles.pop(shard, None)
     pbar.close()
 
+    verify_safetensors_metadata(out_root)
     _copy_side_files(args.host_model, out_root)
 
     n_total = ctr["n_total"]
