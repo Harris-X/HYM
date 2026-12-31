@@ -139,27 +139,91 @@ def has_safetensors_checkpoint(base_path: str) -> bool:
     )
 
 
-class LazySafetensorsCheckpoint:
-    """基于 mmap 的惰性只读 checkpoint: 按 key 逐个取张量, 不把整份模型读进内存。
+def has_lazy_checkpoint(base_path: str) -> bool:
+    """目录是否可走流式/惰性读 (safetensors mmap 或 pytorch .bin 分片 LRU)。"""
+    for fn in (
+        "model.safetensors.index.json",
+        "model.safetensors",
+        "pytorch_model.bin.index.json",
+        "pytorch_model.bin",
+    ):
+        if osp.exists(osp.join(base_path, fn)):
+            return True
+    return False
 
-    仅描述 safetensors (分片 index 或单文件); 每个 shard 用一次 safe_open 句柄复用。
+
+def _shard_sort_key(name: str):
+    import re
+    nums = re.findall(r"(\d+)", osp.basename(name))
+    return (int(nums[0]) if nums else -1, name)
+
+
+class LazySafetensorsCheckpoint:
+    """惰性只读 checkpoint: safetensors 走 mmap；.bin 分片走带字节上限的 shard LRU。
+
+    默认 .bin 缓存上限 2GB (至少驻留刚用到的单个 shard)，按 host shard 顺序遍历时
+    每个 shard 只需加载一次，避免整份模型 (~40GB) 读入内存。
     """
 
-    def __init__(self, base_path: str):
+    def __init__(self, base_path: str, max_cache_bytes: int = 2 * 1024 ** 3):
         self.base_path = base_path
+        self.max_cache_bytes = int(max_cache_bytes)
         self._handles: Dict[str, Any] = {}
-        idx = osp.join(base_path, "model.safetensors.index.json")
-        single = osp.join(base_path, "model.safetensors")
-        if osp.exists(idx):
-            with open(idx, "r", encoding="utf-8") as f:
-                self.weight_map: Dict[str, str] = dict(json.load(f)["weight_map"])
-        elif osp.exists(single):
-            with safe_open(single, framework="pt", device="cpu") as f:
+        self._bin_cache: Dict[str, Dict[str, torch.Tensor]] = {}
+        self._bin_sizes: Dict[str, int] = {}
+        self._bin_cache_bytes = 0
+        self.weight_map: Dict[str, str] = {}
+        self.fmt = self._detect_format()
+
+    def _detect_format(self) -> str:
+        st_idx = osp.join(self.base_path, "model.safetensors.index.json")
+        st_single = osp.join(self.base_path, "model.safetensors")
+        pt_idx = osp.join(self.base_path, "pytorch_model.bin.index.json")
+        pt_single = osp.join(self.base_path, "pytorch_model.bin")
+        if osp.exists(st_idx):
+            with open(st_idx, "r", encoding="utf-8") as f:
+                self.weight_map = dict(json.load(f)["weight_map"])
+            return "safetensors"
+        if osp.exists(st_single):
+            with safe_open(st_single, framework="pt", device="cpu") as f:
                 self.weight_map = {k: "model.safetensors" for k in f.keys()}
-        else:
-            raise FileNotFoundError(
-                f"{base_path} 没有 model.safetensors(.index.json), 无法流式读取"
-            )
+            return "safetensors"
+        if osp.exists(pt_idx):
+            with open(pt_idx, "r", encoding="utf-8") as f:
+                self.weight_map = dict(json.load(f)["weight_map"])
+            return "bin"
+        if osp.exists(pt_single):
+            self._load_bin_shard("pytorch_model.bin")
+            self.weight_map = {k: "pytorch_model.bin" for k in self._bin_cache["pytorch_model.bin"]}
+            return "bin"
+        raise FileNotFoundError(
+            f"{base_path} 没有 safetensors / pytorch_model.bin 权重, 无法流式读取"
+        )
+
+    @staticmethod
+    def _torch_load(path: str):
+        try:
+            return torch.load(path, map_location="cpu", weights_only=True)
+        except TypeError:
+            return torch.load(path, map_location="cpu")
+
+    def _load_bin_shard(self, shard: str) -> Dict[str, torch.Tensor]:
+        state = self._bin_cache.get(shard)
+        if state is not None:
+            return state
+        path = osp.join(self.base_path, shard)
+        state = self._torch_load(path)
+        if not isinstance(state, dict):
+            raise ValueError(f"未识别的分片格式: {path}")
+        size = sum(int(v.numel()) * int(v.element_size()) for v in state.values() if torch.is_tensor(v))
+        while self._bin_cache and self._bin_cache_bytes + size > self.max_cache_bytes:
+            old = next(iter(self._bin_cache))
+            self._bin_cache.pop(old)
+            self._bin_cache_bytes -= self._bin_sizes.pop(old, 0)
+        self._bin_cache[shard] = state
+        self._bin_sizes[shard] = size
+        self._bin_cache_bytes += size
+        return state
 
     def _handle(self, shard: str):
         h = self._handles.get(shard)
@@ -172,10 +236,26 @@ class LazySafetensorsCheckpoint:
         return list(self.weight_map.keys())
 
     def get(self, key: str) -> torch.Tensor:
-        return self._handle(self.weight_map[key]).get_tensor(key)
+        shard = self.weight_map[key]
+        if self.fmt == "safetensors":
+            return self._handle(shard).get_tensor(key)
+        return self._load_bin_shard(shard)[key]
+
+    def __getitem__(self, key: str) -> torch.Tensor:
+        return self.get(key)
+
+    def close_shard(self, shard: str) -> None:
+        self._handles.pop(shard, None)
+        if shard in self._bin_cache:
+            self._bin_cache.pop(shard)
+            self._bin_cache_bytes -= self._bin_sizes.pop(shard, 0)
+            self._bin_cache_bytes = max(0, self._bin_cache_bytes)
 
     def close(self) -> None:
         self._handles.clear()
+        self._bin_cache.clear()
+        self._bin_sizes.clear()
+        self._bin_cache_bytes = 0
 
 
 def canon_module_name(name: str) -> str:
@@ -773,7 +853,7 @@ def _run_streaming(args: argparse.Namespace) -> None:
     os.makedirs(out_root, exist_ok=True)
 
     pbar = tqdm(total=len(ckA.weight_map), desc="TA_hyb", disable=args.no_progress)
-    for shard in sorted(shard_to_keys):
+    for shard in sorted(shard_to_keys, key=_shard_sort_key):
         out_state: Dict[str, torch.Tensor] = {}
         for key in shard_to_keys[shard]:
             W_A = ckA.get(key)
@@ -795,8 +875,8 @@ def _run_streaming(args: argparse.Namespace) -> None:
         else:
             torch.save(out_state, shard_out)
         del out_state
-        # 释放该 host shard 的 mmap 句柄 (文件页留给 page cache, 进程 RSS 不累积)
-        ckA._handles.pop(shard, None)
+        # 释放该 host shard (safetensors 关 mmap 句柄; .bin 清 LRU 缓存)
+        ckA.close_shard(shard)
     pbar.close()
 
     verify_safetensors_metadata(out_root)
@@ -861,16 +941,17 @@ def _run_streaming(args: argparse.Namespace) -> None:
 
 
 def run(args: argparse.Namespace) -> None:
-    """I/O 入口: 三个模型都是 safetensors 时走流式 (默认), 否则回退旧的全量加载。"""
+    """I/O 入口: 三个模型都有可惰性读取的权重索引时走流式 (safetensors mmap /
+    pytorch .bin 分片 LRU)，否则回退整份加载。"""
     if getattr(args, "legacy_io", False):
         print("[io] --legacy-io: 使用整份加载 (旧路径)")
         return _run_legacy(args)
     if all(
-        has_safetensors_checkpoint(p)
+        has_lazy_checkpoint(p)
         for p in (args.anchor_model, args.host_model, args.donor_model)
     ):
         return _run_streaming(args)
-    print("[io] 检测到输入不是 safetensors (存在 pytorch_model.bin 等), 回退整份加载路径")
+    print("[io] 检测到输入没有可用索引, 回退整份加载路径")
     return _run_legacy(args)
 
 
