@@ -51,28 +51,33 @@
 |------|------|------|
 | mPLUG-Owl2-llama2-7B | `~/autodl-fs/AdaMMS_downloaded_models/mplug-owl2-llama2-7b` | host / 目标架构 |
 | LLaVA-v1.5-7B | `~/autodl-fs/AdaMMS_downloaded_models/llava-v1.5-7b` | donor |
-| Llama-2-7b-hf | `~/autodl-fs/AdaMMS_downloaded_models/Llama-2-7b-hf` | anchor/base（官方 gated 仓库 `meta-llama/Llama-2-7b-hf`，用有权限的 HF token 下载） |
+| Llama-2-7b-hf | `~/autodl-fs/AdaMMS_downloaded_models/Llama-2-7b-hf` | anchor/base（当前使用官方 `meta-llama/Llama-2-7b-hf` 经 hf-mirror + 有权限 token 下载；亦可用同权重开源镜像 `NousResearch/Llama-2-7b-hf`）。`lazy_weights.LazyCheckpoint` 同时支持 safetensors 与 `.bin` 两种格式，**下载 safetensors 即为完整权重**，`--exclude "*.bin"` 只是避免重复下载约 27GB 的 `.bin` 副本（数据盘仅 ~40GB 余量）；若确实需要 `.bin` 去掉该 exclude 即可 |
 
 ```bash
-# 官方 meta-llama/Llama-2-7b-hf（gated，需 token 已接受 Llama-2 协议；--exclude "*.bin" 避免重复下载 bin 权重占磁盘）
+# 官方 meta-llama/Llama-2-7b-hf（gated，需已接受 Llama-2 协议的 token）
+# 本机直连 huggingface.co 不可达，必须设置 HF_ENDPOINT=https://hf-mirror.com；
+# 不加 --exclude "*.bin" 会额外下载约 27GB bin 权重，容易占满数据盘
 cd /root/autodl-fs/AdaMMS_downloaded_models
+export HF_ENDPOINT=https://hf-mirror.com
+unset HF_HUB_ENABLE_HF_TRANSFER          # 本机 hf_transfer 会报 Io ENOENT
 /root/autodl-fs/envs/qwen2vl-merge/bin/huggingface-cli download \
   --token <HF_TOKEN> --resume-download \
   meta-llama/Llama-2-7b-hf --local-dir Llama-2-7b-hf --exclude "*.bin"
 
-# 若官方 gated 仓库 401（token 未获授权/需先在网页接受 license），可改用同权重公开镜像：
-source /root/miniconda3/etc/profile.d/conda.sh && conda activate /root/autodl-fs/envs/qwen2vl-merge
-export HF_ENDPOINT=https://hf-mirror.com HF_HOME=/root/autodl-fs/huggingface HF_HUB_ENABLE_HF_TRANSFER=1
-python - <<'PY'
-from huggingface_hub import snapshot_download
-snapshot_download('NousResearch/Llama-2-7b-hf',
-    local_dir='/root/autodl-fs/AdaMMS_downloaded_models/Llama-2-7b-hf',
-    allow_patterns=['*.json','*.model','*.safetensors','tokenizer*','*.md','*.txt'],
-    ignore_patterns=['*.bin'])
-PY
+# 备选：同权重开源镜像 NousResearch/Llama-2-7b-hf（无需 gated 权限，同样走 hf-mirror）
+cd /root/autodl-fs/AdaMMS_downloaded_models
+export HF_ENDPOINT=https://hf-mirror.com
+unset HF_HUB_ENABLE_HF_TRANSFER
+/root/autodl-fs/envs/qwen2vl-merge/bin/huggingface-cli download --resume-download \
+  NousResearch/Llama-2-7b-hf --local-dir Llama-2-7b-hf --exclude "*.bin"
 ```
 
-> 2026-12-31 实测：用提供的 HF token 访问 `meta-llama/Llama-2-7b-hf` 返回 401 GatedRepoError（hf-mirror 对 meta repo 需 token 具备该 gated 仓库权限），故当前目录权重由 `NousResearch/Llama-2-7b-hf` 镜像下载（与官方 safetensors 同权重）；若后续 meta 权限可用，可重跑上面官方命令覆盖。
+> 2026-12-31 排查记录 / 2027-01-01 状态：
+> - 直连 `huggingface.co` 会报 `FileMetadataError / LocalEntryNotFoundError`（需设置 `HF_ENDPOINT=https://hf-mirror.com`）。
+> - 旧 token `hf_uJk...` 在 hf-mirror 访问 gated 仓库返回 401 GatedRepoError；换用具备权限的 token 后 `config.json` 返回 200。
+> - 开启 `HF_HUB_ENABLE_HF_TRANSFER=1` 时实测报 `Io: No such file or directory (os error 2)`，故关闭。
+> - **已完成**：`~/autodl-fs/AdaMMS_downloaded_models/Llama-2-7b-hf` 已下载完整（safetensors 2 shard：9.3G + 3.3G，config/index/tokenizer 齐全）；`run_adamms.sh --dry-run` 通过。G3 实验尚未启动，待 G1（qwen2vl）`wudi2` 跑完/GPU 空闲后执行。
+> - 使用开源镜像 `NousResearch/Llama-2-7b-hf` 时两者 safetensors 权重一致，文档已同步两种方式。
 
 输出与日志（与 qwen2vl 组分开存放，避免方法目录冲突）：
 

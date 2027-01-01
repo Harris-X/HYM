@@ -164,13 +164,11 @@ bash /root/autodl-fs/HYM/run/qwen2vl/run_adamms.sh --proxy
   - 结果位置：`/root/autodl-fs/results/adamms/lmms_eval_logs/{method}/{method}-llava2qwen-alpha0.3/`（ta_hyb 为 `ta_hyb/ta_hyb_r128_a0p5_ia0p3/`）
   - 各目录含 8 个 `*_results.json` 与对应 `*_samples_*.jsonl`；`ocrbench_results.txt` 在 `lmms_eval_logs/{method}/results/`，提交文件在 `submissions/`。
   - 这些 `(方法, 任务)` 再跑主脚本会自动跳过（打印「已有评测结果，跳过」）；`run_adamms.sh --only <method>` 只跑指定方法，不会重跑它们。
-- **正在跑（后台队列，sequential）**：`svd` → `iso` → `wudi` → `wudi2`
-  - 当前：`svd` 合并已完成（13:22，196 模块 / 16GB）；`mmmu_val` 已完成（`mmmu_acc=0.46444`）；`mme` 评测中（2374 条，约 56%）；之后依次 `iso`、`wudi`、`wudi2`。
-  - 队列摘要日志：`/root/autodl-fs/results/adamms/logs/queue_g1_baselines.log`
-  - 每次方法运行自己的目录：`/root/autodl-fs/results/adamms/logs/<时间戳>/`（`latest` 指向最近一次）；
-    合并日志 `logs/latest/merge/{method}.log`，评测日志 `logs/latest/eval/{method}/{task}.attempt1.log`。
-  - 已完成结果：`/root/autodl-fs/results/adamms/lmms_eval_logs/{svd,iso,wudi,wudi2}/`。
-  - 实际耗时参考：`svd` 合并 196 模块约 14 分钟（RTX 4090），8 数据集评测约 5–7 小时；`iso` 合并约 10–15 分钟；`wudi`/`wudi2` 300 步优化约 20–60 分钟（视层尺寸）。
+- **当前进度（2027-01-01 14:08 更新）**：
+  - 已完成 8/8：`adamms`、`task_arith`、`ties`、`dare_ties`、`dare_linear`、`ta_hyb`、`svd`、`iso`、`wudi`
+  - 正在跑：`wudi2` 合并中（632/730，约 87%，预计 ~8 分钟完成），合并完成后自动进入 8 数据集评测，结果在 `/root/autodl-fs/results/adamms/lmms_eval_logs/wudi2/`。
+  - 队列运行在 screen `adamms`（环境 `qwen2vl-merge`）；查看：`screen -r adamms`、`tail -f /root/autodl-fs/results/adamms/logs/queue_g1_baselines.log`、`tail -f /root/autodl-fs/results/adamms/logs/latest/merge/wudi2.log`（合并）或 `.../eval/wudi2/<task>.attempt1.log`（评测）。
+- **历史说明**：2026-12-31 14:11 前后旧队列进程曾被中断一次，`svd` 合并产物与 `mmmu_val` 保留，14:17 在 screen 内重启续跑；之后 `svd`/`iso`/`wudi` 均完整跑完 8 数据集。
 
 **日志实时写入**：`PYTHONUNBUFFERED=1` + `python3 -u`，合并/lmms-eval 的进度条与日志逐行落盘，不需要等进程结束；`run.log` 由脚本按行 `>>` 追加（不再用 `tee` 管道），也能实时看到。
 
